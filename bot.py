@@ -11,7 +11,7 @@ from aiogram.types import (
 )
 from io import BytesIO
 
-TOKEN = "9040177743:AAG9ipxtajk3JjKt6m9hCgWovuLfS9xYjhg"
+TOKEN = os.environ.get("BOT_TOKEN")
 
 
 def calc(km, rate, tolls):
