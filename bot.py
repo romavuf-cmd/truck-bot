@@ -1,3 +1,4 @@
+import os
 import asyncio
 from decimal import Decimal
 from aiogram import Bot, Dispatcher, F
