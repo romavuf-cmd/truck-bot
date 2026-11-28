@@ -119,58 +119,58 @@ async def s(m: Message):
 
 
 @dp.message(F.text == "🚚 Новый рейс")
-async def n(m: Message, st: FSMContext):
-    await st.set_state(W.f)
+async def n(m: Message, state: FSMContext):
+    await state.set_state(W.f)
     await m.answer("Откуда едем?")
 
 
 @dp.message(W.f)
-async def f(m: Message, st: FSMContext):
-    await st.update_data(f=m.text)
-    await st.set_state(W.t)
+async def f(m: Message, state: FSMContext):
+    await state.update_data(f=m.text)
+    await state.set_state(W.t)
     await m.answer("Куда едем?")
 
 
 @dp.message(W.t)
-async def t(m: Message, st: FSMContext):
-    await st.update_data(t=m.text)
-    await st.set_state(W.km)
+async def t(m: Message, state: FSMContext):
+    await state.update_data(t=m.text)
+    await state.set_state(W.km)
     await m.answer("Сколько км?")
 
 
 @dp.message(W.km)
-async def km(m: Message, st: FSMContext):
+async def km(m: Message, state: FSMContext):
     try:
         v = Decimal(m.text.replace(",", "."))
     except Exception:
         return await m.answer("Число, например 950")
-    await st.update_data(km=v)
-    await st.set_state(W.rate)
+    await state.update_data(km=v)
+    await state.set_state(W.rate)
     await m.answer("Ставка, ₽?")
 
 
 @dp.message(W.rate)
-async def rate(m: Message, st: FSMContext):
+async def rate(m: Message, state: FSMContext):
     try:
         v = Decimal(m.text.replace(",", "."))
     except Exception:
         return await m.answer("Число, например 85000")
-    await st.update_data(rate=v)
-    await st.set_state(W.tolls)
+    await state.update_data(rate=v)
+    await state.set_state(W.tolls)
     await m.answer("Платные дороги, ₽? (0 если нет)")
 
 
 @dp.message(W.tolls)
-async def tolls(m: Message, st: FSMContext):
+async def tolls(m: Message, state: FSMContext):
     try:
         v = Decimal(m.text.replace(",", "."))
     except Exception:
         return await m.answer("Число, например 2500")
-    d = await st.get_data()
+    d = await state.get_data()
     r = calc(d["km"], d["rate"], v)
     route = f"{d['f']}-{d['t']}"
-    await st.update_data(res=r, route=route)
-    await st.set_state(None)
+    await state.update_data(res=r, route=route)
+    await state.set_state(None)
     await m.answer(
         f"📊 Расчёт:\nПробег: {r['km']:.0f} км\nДоход: {r['rate']:.0f} ₽\n"
         f"Расходы: {r['total']:.0f} ₽\nПрибыль: {r['profit']:.0f} ₽\n"
@@ -180,8 +180,8 @@ async def tolls(m: Message, st: FSMContext):
 
 
 @dp.callback_query(F.data == "pdf")
-async def p(cb: CallbackQuery, st: FSMContext):
-    d = await st.get_data()
+async def p(cb: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
     if "res" not in d:
         return await cb.answer("Сначала создай рейс", show_alert=True)
     await cb.message.answer_document(
@@ -191,8 +191,8 @@ async def p(cb: CallbackQuery, st: FSMContext):
 
 
 @dp.callback_query(F.data == "excel")
-async def e(cb: CallbackQuery, st: FSMContext):
-    d = await st.get_data()
+async def e(cb: CallbackQuery, state: FSMContext):
+    d = await state.get_data()
     if "res" not in d:
         return await cb.answer("Сначала создай рейс", show_alert=True)
     await cb.message.answer_document(
@@ -205,6 +205,9 @@ async def main():
     print("Бот запущен...")
     await dp.start_polling(bot)
 
+
+if __name__ == "__main__":
+    asyncio.run(main())
 
 if __name__ == "__main__":
     asyncio.run(main())
