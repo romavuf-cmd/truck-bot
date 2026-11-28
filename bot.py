@@ -26,20 +26,28 @@ MAX_VOLUME_M3 = Decimal("90")
 
 # ---------- ГЕО И РАССТОЯНИЕ ----------
 
+_geo_cache: dict[str, tuple[float, float] | None] = {}
+
+
 async def get_coords(city: str):
+    key = city.strip().lower()
+    if key in _geo_cache:
+        return _geo_cache[key]
     url = "https://nominatim.openstreetmap.org/search"
     params = {"q": city, "format": "json", "limit": 1}
-    headers = {"User-Agent": "TruckBot/1.0"}
+    headers = {"User-Agent": "TruckBot/1.0 (contact: bot@example.com)"}
+    result = None
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, params=params, headers=headers, timeout=15) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     if data:
-                        return float(data[0]["lat"]), float(data[0]["lon"])
+                        result = (float(data[0]["lat"]), float(data[0]["lon"]))
     except Exception:
-        pass
-    return None
+        result = None
+    _geo_cache[key] = result
+    return result
 
 
 async def get_distance(from_city: str, to_city: str):
@@ -89,31 +97,53 @@ def calc(km: Decimal, rate_per_km: Decimal, tolls: Decimal = Decimal("0")) -> di
 
 # ---------- ATI.SU ----------
 
-def ati_board_ids() -> list[str]:
+def ati_board_ids_env() -> list[str]:
     return [b.strip() for b in ATI_BOARD_IDS_RAW.split(",") if b.strip()]
 
 
-async def search_ati_loads() -> list[dict] | None:
+async def get_all_viewable_board_ids() -> list[str] | None:
     """
-    Ищет грузы на персональных площадках ATI.SU.
-    Возвращает список cargos или None при ошибке.
-    ВАЖНО: API ATI.SU ищет только на персональных площадках, не на всей бирже.
+    Возвращает ID всех площадок, где аккаунт может смотреть грузы.
+    None при ошибке сети/авторизации.
     """
     if not ATI_TOKEN:
         return None
-    boards = ati_board_ids()
-    if not boards:
-        return []
+    url = "https://api.ati.su/v1.0/boards/external/board/canView"
+    headers = {
+        "Authorization": f"Bearer {ATI_TOKEN}",
+        "Accept": "application/json",
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=30) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                if not isinstance(data, list):
+                    return None
+                out = []
+                for board in data:
+                    if board.get("BoardType") == "loads":
+                        bid = board.get("ID")
+                        if bid:
+                            out.append(bid)
+                return out
+    except Exception:
+        return None
 
+
+async def search_ati_loads(board_ids: list[str]) -> list[dict] | None:
+    """Ищет грузы по конкретным площадкам."""
+    if not ATI_TOKEN or not board_ids:
+        return None
     base = "https://api.ati.su/gw/search_loads/integration/v1/loads/search/by-boards"
-    qs = "&".join(f"board_ids={b}" for b in boards) + "&take=200"
+    qs = "&".join(f"board_ids={b}" for b in board_ids) + "&take=200"
     url = f"{base}?{qs}"
     headers = {
         "Authorization": f"Bearer {ATI_TOKEN}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=30) as resp:
@@ -138,24 +168,20 @@ def _deep_get(d, *keys, default=None):
 
 
 def parse_ati_cargo(c: dict) -> dict | None:
-    """
-    Извлекает from/to/weight/volume/rate из cargo ATI.SU.
-    Пытается угадать структуру по нескольким возможным путям.
-    Возвращает dict или None, если критичных полей нет.
-    """
     from_city = (
         _deep_get(c, "route", "loading", "city", "name")
         or _deep_get(c, "route", "loading", "city", "nameFull")
         or _deep_get(c, "loading", "city", "name")
         or _deep_get(c, "from", "city")
+        or _deep_get(c, "fromCity", "name")
     )
     to_city = (
         _deep_get(c, "route", "unloading", "city", "name")
         or _deep_get(c, "route", "unloading", "city", "nameFull")
         or _deep_get(c, "unloading", "city", "name")
         or _deep_get(c, "to", "city")
+        or _deep_get(c, "toCity", "name")
     )
-
     weight = (
         _deep_get(c, "route", "loading", "cargos", 0, "weight", "quantity")
         or _deep_get(c, "cargo", "weight")
@@ -166,8 +192,6 @@ def parse_ati_cargo(c: dict) -> dict | None:
         or _deep_get(c, "cargo", "volume")
         or _deep_get(c, "volume")
     )
-
-    # ставка может быть в разных местах
     rate_total = (
         _deep_get(c, "payment", "price")
         or _deep_get(c, "payment", "amount")
@@ -177,8 +201,6 @@ def parse_ati_cargo(c: dict) -> dict | None:
 
     if not from_city or not to_city:
         return None
-
-    # отсекаем то, что не влезает в фуру
     try:
         if weight is not None and Decimal(str(weight)) > MAX_WEIGHT_T:
             return None
@@ -196,53 +218,82 @@ def parse_ati_cargo(c: dict) -> dict | None:
     }
 
 
-async def get_ati_offers() -> tuple[list[dict], str]:
+async def build_real_offers(target_distance: int) -> tuple[list[dict], str]:
     """
     Возвращает (offers, status_message).
-    offers — список с реальными полями from/to/rate/прибыль.
-    status_message — текст для пользователя (что произошло).
+    offers — уже с расстоянием, ставкой за км и экономикой.
     """
     if not ATI_TOKEN:
         return [], "⚠️ ATI_API_TOKEN не задан в Railway → Variables."
 
-    boards = ati_board_ids()
-    if not boards:
-        return [], (
-            "⚠️ API ATI.SU ищет <b>только на персональных площадках</b>, "
-            "не на всей бирже.\n\n"
-            "Переменная <code>ATI_BOARD_IDS</code> пустая. "
-            "Попроси грузовладельцев добавить тебя на их площадки, "
-            "затем добавь ID в Railway → Variables.\n\n"
-            "Пока показываю демо-предложения."
-        )
+    auto_ids = await get_all_viewable_board_ids()
+    if auto_ids:
+        boards = auto_ids
+        source = f"автоматически: {len(boards)} площадок"
+    else:
+        boards = ati_board_ids_env()
+        if not boards:
+            return [], (
+                "⚠️ Не удалось получить список площадок ни автоматически, "
+                "ни из <code>ATI_BOARD_IDS</code>.\n\n"
+                "Вступи на открытые площадки: https://ati.su/boards/public"
+            )
+        source = f"из ATI_BOARD_IDS: {len(boards)} шт."
 
-    cargos = await search_ati_loads()
+    cargos = await search_ati_loads(boards)
     if cargos is None:
-        return [], "❌ Не удалось получить данные от ATI.SU. Проверь токен и ID площадок."
-
+        return [], "❌ Не удалось получить данные от ATI.SU. Проверь токен."
     if not cargos:
-        return [], (
-            f"На твоих площадках сейчас нет грузов "
-            f"(проверено {len(boards)} шт.). Показываю демо."
-        )
+        return [], f"На площадках ({source}) сейчас нет грузов."
 
-    parsed = []
-    for c in cargos:
-        p = parse_ati_cargo(c)
-        if not p:
-            continue
-        parsed.append(p)
-
+    parsed = [p for p in (parse_ati_cargo(c) for c in cargos) if p]
     if not parsed:
         return [], (
-            f"Получено {len(cargos)} грузов, но ни один не подошёл под фуру "
-            f"23.5 т / 90 м³ или не удалось разобрать поля. Показываю демо."
+            f"Получено {len(cargos)} грузов, но ни один не подошёл "
+            f"под фуру 23.5 т / 90 м³ (или не распознались поля)."
         )
 
-    return parsed, f"✅ Найдено {len(parsed)} реальных предложений на ATI.SU."
+    # Обогащаем расстоянием и экономикой. Ограничиваем 12, чтобы не ждать долго.
+    low = Decimal(str(target_distance)) * Decimal("0.70")
+    high = Decimal(str(target_distance)) * Decimal("1.30")
+
+    offers = []
+    checked = 0
+    for p in parsed[:12]:
+        if p["rate_total"] is None:
+            continue
+        km = await get_distance(p["from"], p["to"])
+        checked += 1
+        if km is None:
+            continue
+        if km < low or km > high:
+            continue
+        rate_per_km = p["rate_total"] / km
+        r = calc(km, rate_per_km)
+        offers.append({
+            "from": p["from"],
+            "to": p["to"],
+            "rate_per_km": rate_per_km,
+            "km": km,
+            "profit": r["profit"],
+            "margin": r["margin"],
+            "profit_per_km": r["profit_per_km"],
+            "calc_result": r,
+            "is_demo": False,
+        })
+
+    if not offers:
+        return [], (
+            f"Найдено {len(parsed)} подходящих грузов, проверено {checked}, "
+            f"но ни один не попал в диапазон {low:.0f}–{high:.0f} км. "
+            f"Показываю демо."
+        )
+
+    offers.sort(key=lambda o: o["profit"], reverse=True)
+    return offers, f"✅ Реальные предложения ({source}): {len(offers)} шт."
 
 
-# ---------- ДЕМО-ПРЕДЛОЖЕНИЯ ----------
+# ---------- ДЕМО ----------
 
 ROUTES_BY_DISTANCE = {
     500:   ("Москва", "Нижний Новгород"),
@@ -319,7 +370,7 @@ def offers_kb(distance: int, offers: list[dict]) -> InlineKeyboardMarkup:
     for i, o in enumerate(offers[:10]):
         m = medals[i] if i < 3 else f"{i + 1}."
         rows.append([InlineKeyboardButton(
-            text=f"{m} {o['from'][:12]}→{o['to'][:12]} · {o['rate_per_km']:.0f} ₽/км",
+            text=f"{m} {o['from'][:10]}→{o['to'][:10]} · {o['rate_per_km']:.0f} ₽/км",
             callback_data=f"pick:{distance}:{i}",
         )])
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="dist:back")])
@@ -347,14 +398,21 @@ def make_excel(d, route):
     for i, (k, v) in enumerate(rows, start=3):
         ws[f"A{i}"] = k
         ws[f"B{i}"] = v
-    ws["A13"] = "Доход"; ws["B13"] = float(d["rate_total"])
-    ws["A14"] = "Расходы"; ws["B14"] = float(d["total"])
-    ws["A15"] = "Прибыль"; ws["B15"] = float(d["profit"])
-    chart = BarChart(); chart.title = "Доход / Расход / Прибыль"
+    ws["A13"] = "Доход"
+    ws["B13"] = float(d["rate_total"])
+    ws["A14"] = "Расходы"
+    ws["B14"] = float(d["total"])
+    ws["A15"] = "Прибыль"
+    ws["B15"] = float(d["profit"])
+    chart = BarChart()
+    chart.title = "Доход / Расход / Прибыль"
     chart.add_data(Reference(ws, min_col=2, min_row=13, max_row=15), titles_from_data=False)
     chart.set_categories(Reference(ws, min_col=1, min_row=13, max_row=15))
     ws.add_chart(chart, "D3")
-    buf = BytesIO(); wb.save(buf); buf.seek(0); return buf
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
 
 
 def make_pdf(d, route):
@@ -364,15 +422,18 @@ def make_pdf(d, route):
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet
     buf = BytesIO()
-    try:
-        pdfmetrics.registerFont(TTFont("D", "C:/Windows/Fonts/DejaVuSans.ttf"))
-        font = "D"
-    except Exception:
+    font = "Helvetica"
+    for path in (
+        "C:/Windows/Fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    ):
         try:
-            pdfmetrics.registerFont(TTFont("D", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+            pdfmetrics.registerFont(TTFont("D", path))
             font = "D"
+            break
         except Exception:
-            font = "Helvetica"
+            continue
     doc = SimpleDocTemplate(buf)
     story = [Paragraph(f"Отчёт: {route}", getSampleStyleSheet()["Title"]), Spacer(1, 12)]
     data = [
@@ -386,13 +447,17 @@ def make_pdf(d, route):
         ["Прибыль на км, ₽", f"{d['profit_per_km']:.2f}"],
     ]
     t = Table(data, colWidths=[220, 180])
-    t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 1, colors.grey),
-                           ("FONTNAME", (0, 0), (-1, -1), font)]))
+    t.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 1, colors.grey),
+        ("FONTNAME", (0, 0), (-1, -1), font),
+    ]))
     story.append(t)
-    doc.build(story); buf.seek(0); return buf
+    doc.build(story)
+    buf.seek(0)
+    return buf
 
 
-# ---------- СОСТОЯНИЯ И БОТ ----------
+# ---------- FSM ----------
 
 class W(StatesGroup):
     f = State()
@@ -421,7 +486,7 @@ async def s(m: Message):
     await m.answer("Привет! Выбери действие.", reply_markup=MENU)
 
 
-# ---------- СЦЕНАРИЙ 1: НОВЫЙ РЕЙС ----------
+# ---------- НОВЫЙ РЕЙС ----------
 
 @dp.message(F.text == "🚚 Новый рейс")
 async def n(m: Message, state: FSMContext):
@@ -486,7 +551,7 @@ async def set_tolls(m: Message, state: FSMContext):
     )
 
 
-# ---------- СЦЕНАРИЙ 2: ВЫБОР ДАЛЬНОСТИ ----------
+# ---------- ВЫБОР ДАЛЬНОСТИ ----------
 
 @dp.message(F.text == "🎯 Выбор дальности")
 async def choose_distance(m: Message, state: FSMContext):
@@ -508,53 +573,23 @@ async def on_distance(cb: CallbackQuery, state: FSMContext):
         return await cb.answer("Ошибка", show_alert=True)
 
     await cb.message.edit_text(
-        f"🔎 Анализирую рынок ATI.SU для дальности {distance} км…"
+        f"🔎 Анализирую рынок ATI.SU для дальности {distance} км…\n"
+        f"Это может занять до 30 секунд."
     )
     await cb.answer()
 
-    # 1) пробуем реальные данные
-    real_offers, status = await get_ati_offers()
-
-    offers = []
-    if real_offers:
-        # реальные: считаем прибыль и фильтруем по дальности ±25%
-        low = Decimal(str(distance)) * Decimal("0.75")
-        high = Decimal(str(distance)) * Decimal("1.25")
-        for p in real_offers:
-            km = await get_distance(p["from"], p["to"])
-            if km is None:
-                continue
-            if km < low or km > high:
-                continue
-            if p["rate_total"] is None:
-                continue
-            rate_per_km = p["rate_total"] / km
-            r = calc(km, rate_per_km)
-            offers.append({
-                "from": p["from"],
-                "to": p["to"],
-                "rate_per_km": rate_per_km,
-                "km": km,
-                "profit": r["profit"],
-                "margin": r["margin"],
-                "profit_per_km": r["profit_per_km"],
-                "calc_result": r,
-                "is_demo": False,
-            })
-
-    # 2) если реальных нет — демо
+    real_offers, status = await build_real_offers(distance)
     used_demo = False
-    if not offers:
+    if real_offers:
+        offers = real_offers
+    else:
         offers = generate_demo_offers(distance)
         used_demo = True
 
     offers.sort(key=lambda o: o["profit"], reverse=True)
     await state.update_data(current_distance=distance, current_offers=offers)
 
-    # 3) формируем сообщение
-    header = f"🎯 <b>Дальность: {distance} км от Москвы</b>\n\n"
-    header += f"{status}\n\n"
-
+    header = f"🎯 <b>Дальность: {distance} км от Москвы</b>\n\n{status}\n\n"
     medals = ["🥇", "🥈", "🥉"]
     body = ""
     for i, o in enumerate(offers[:10]):
@@ -570,8 +605,12 @@ async def on_distance(cb: CallbackQuery, state: FSMContext):
 
     full = header + body
     if used_demo:
-        full += "⚠️ <i>Это демо. Реальные заявки появятся, когда API ATI.SU начнёт возвращать данные с твоих площадок.</i>"
-
+        full += (
+            "⚠️ <i>Это демо. Чтобы пошли реальные заявки:\n"
+            "1) убедись, что токен ATI_API_TOKEN актуален;\n"
+            "2) вступи на открытые площадки https://ati.su/boards/public\n"
+            "или создай свою — бот сам подхватит их ID через canView.</i>"
+        )
     if len(full) > 4000:
         full = full[:3900] + "\n…"
 
